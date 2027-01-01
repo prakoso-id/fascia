@@ -5,12 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Instant, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, validate_config};
+use crate::config::{ArchitectureConfig, Config, validate_config};
 use crate::ledger::{
     IndexLock, StateDb,
     models::{EdgeInput, FileRecord},
@@ -41,6 +42,56 @@ struct CandidateFile {
     source: String,
 }
 
+struct CompiledLayerMatcher<'a> {
+    layers: Vec<(&'a str, GlobSet)>,
+}
+
+impl<'a> CompiledLayerMatcher<'a> {
+    fn from_config(arch: &'a ArchitectureConfig) -> Result<Self> {
+        let mut layers = Vec::with_capacity(arch.layers.len());
+        for layer in &arch.layers {
+            let mut builder = GlobSetBuilder::new();
+            for pattern in &layer.paths {
+                let norm = normalize_rel_path(pattern);
+                let glob = GlobBuilder::new(&norm)
+                    .literal_separator(true)
+                    .build()
+                    .with_context(|| {
+                        format!(
+                            "invalid glob pattern '{}' in layer '{}'",
+                            pattern, layer.name
+                        )
+                    })?;
+                builder.add(glob);
+            }
+            let set = builder.build().with_context(|| {
+                format!("failed to compile globs for layer '{}'", layer.name)
+            })?;
+            layers.push((layer.name.as_str(), set));
+        }
+        Ok(Self { layers })
+    }
+
+    fn resolve(&self, rel_path: &str) -> Result<Option<String>> {
+        let normalized = normalize_rel_path(rel_path);
+        let mut matched: Vec<&str> = Vec::new();
+        for (name, set) in &self.layers {
+            if set.is_match(&normalized) {
+                matched.push(*name);
+            }
+        }
+        match matched.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matched[0].to_string())),
+            _ => bail!(
+                "path '{}' matches overlapping layers: {}",
+                normalized,
+                matched.join(", ")
+            ),
+        }
+    }
+}
+
 pub fn index_repo(repo_root: &Path, config: &Config, full: bool) -> Result<IndexSummary> {
     index_repo_with_registry(
         repo_root,
@@ -63,6 +114,7 @@ pub fn index_repo_with_registry(
     let mut db = StateDb::open_read_write(repo_root)?;
     let packages = PackageRegistry::discover(repo_root, &config.index.exclude)?;
     let exclude_set = build_exclude_globset(&config.index.exclude)?;
+    let layer_matcher = CompiledLayerMatcher::from_config(&config.architecture)?;
     let indexed_at = Utc::now().to_rfc3339();
 
     // Pass 1: Walk repository, filter by excludes & language adapters, hash files,
@@ -130,7 +182,7 @@ pub fn index_repo_with_registry(
             .map(|p| p.root.clone())
             .unwrap_or_default();
         let module_path = parent_rel_dir(&rel_path);
-        let layer_name = config.architecture.resolve_file_layer(&rel_path)?;
+        let layer_name = layer_matcher.resolve(&rel_path)?;
         let is_test = is_test_path(&rel_path);
 
         known_files.insert(rel_path.clone());
@@ -161,11 +213,8 @@ pub fn index_repo_with_registry(
         .map(|f| (f.path.clone(), f))
         .collect();
 
-    let removed_files = db.delete_files_not_in(&known_files)?;
-
-    // Determine which files need re-indexing and upsert their metadata first so Pass 2
-    // can resolve cross-file dst_file_id references for newly added files.
-    let mut to_index: Vec<(usize, i64)> = Vec::new();
+    // Determine which files need re-indexing without mutating StateDb yet.
+    let mut changed_indices: Vec<usize> = Vec::new();
     let mut skipped_unchanged = 0usize;
 
     for (idx, cand) in candidates.iter().enumerate() {
@@ -181,29 +230,29 @@ pub fn index_repo_with_registry(
         if unchanged {
             skipped_unchanged += 1;
         } else {
-            let file_id = db.upsert_file_metadata(&cand.record)?;
-            to_index.push((idx, file_id));
+            changed_indices.push(idx);
         }
     }
 
-    // Pass 2: Extract symbols and edges with full ResolveContext.
+    // Pass 2 (in-memory): Extract symbols and edges with full ResolveContext BEFORE
+    // committing any new blake3 hashes to StateDb so an extraction error never leaves
+    // files marked up-to-date with stale/missing symbols or edges.
     let ctx = ResolveContext {
         repo_root,
         known_files: &known_files,
         packages: &packages,
     };
 
-    let mut indexed_files = 0usize;
-    for (idx, file_id) in to_index {
+    let mut extracted_batch = Vec::with_capacity(changed_indices.len());
+    for idx in changed_indices {
         let cand = &mut candidates[idx];
         let Some(adapter) = registry.adapter_for_language(&cand.record.language) else {
             continue;
         };
 
         let extracted = adapter.extract(&cand.record.path, &cand.source, &ctx)?;
-        if extracted.is_test_file && !cand.record.is_test {
+        if extracted.is_test_file {
             cand.record.is_test = true;
-            db.upsert_file_metadata(&cand.record)?;
         }
 
         let resolved_edges: Vec<EdgeInput> = extracted
@@ -225,7 +274,24 @@ pub fn index_repo_with_registry(
             })
             .collect();
 
-        db.replace_file_symbols_and_edges(file_id, &extracted.symbols, &resolved_edges)?;
+        extracted_batch.push((idx, extracted.symbols, resolved_edges));
+    }
+
+    // Commit to StateDb only after all extractions succeed:
+    // 1) Remove deleted files.
+    // 2) Upsert all changed file metadata so every target exists for cross-file edge FKs.
+    // 3) Replace symbols and edges for each changed file.
+    let removed_files = db.delete_files_not_in(&known_files)?;
+
+    let mut upserted_ids = Vec::with_capacity(extracted_batch.len());
+    for (idx, _, _) in &extracted_batch {
+        let file_id = db.upsert_file_metadata(&candidates[*idx].record)?;
+        upserted_ids.push(file_id);
+    }
+
+    let mut indexed_files = 0usize;
+    for ((_, symbols, resolved_edges), file_id) in extracted_batch.into_iter().zip(upserted_ids) {
+        db.replace_file_symbols_and_edges(file_id, &symbols, &resolved_edges)?;
         indexed_files += 1;
     }
 
@@ -640,5 +706,87 @@ mod tests {
             .expect("compute_freshness after modifying file");
         assert!(!stale.missing_index);
         assert_eq!(stale.stale_files_count, 1);
+    }
+
+    struct FailingOnKeywordAdapter;
+
+    impl LanguageAdapter for FailingOnKeywordAdapter {
+        fn language_id(&self) -> &'static str {
+            "stub"
+        }
+
+        fn extensions(&self) -> &'static [&'static str] {
+            &["stub"]
+        }
+
+        fn extract(
+            &self,
+            rel_path: &str,
+            source: &str,
+            ctx: &ResolveContext,
+        ) -> Result<ExtractedFile> {
+            if source.contains("FAIL_EXTRACT") {
+                bail!("simulated extraction failure in {rel_path}");
+            }
+            StubAdapter.extract(rel_path, source, ctx)
+        }
+    }
+
+    #[test]
+    fn test_failed_extract_does_not_commit_new_hash_and_remains_stale() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        let a_v1 = "fn a_v1\n";
+        let b_v1 = "fn b_v1\n";
+        fs::write(root.join("src/a.stub"), a_v1).unwrap();
+        fs::write(root.join("src/b.stub"), b_v1).unwrap();
+
+        let config = Config::default();
+        let registry = LanguageRegistry::from_adapters(vec![Box::new(FailingOnKeywordAdapter)]);
+
+        // Initial index succeeds
+        let initial = index_repo_with_registry(root, &config, false, &registry)
+            .expect("initial index");
+        assert_eq!(initial.indexed_files, 2);
+
+        let a_v1_hash = blake3::hash(a_v1.as_bytes()).to_hex().to_string();
+        let b_v1_hash = blake3::hash(b_v1.as_bytes()).to_hex().to_string();
+
+        // Modify both files; b.stub triggers an extraction error
+        fs::write(root.join("src/a.stub"), "fn a_v2\n").unwrap();
+        fs::write(root.join("src/b.stub"), "FAIL_EXTRACT\n").unwrap();
+
+        let err = index_repo_with_registry(root, &config, false, &registry)
+            .expect_err("index must fail when adapter.extract errors");
+        assert!(err.to_string().contains("simulated extraction failure"));
+
+        // Neither file's new blake3 hash should have been committed to StateDb
+        let db = StateDb::open_read_only(root)
+            .expect("open_read_only")
+            .expect("state.db should exist");
+        let files = db.list_files().expect("list_files");
+        let a_rec = files.iter().find(|f| f.path == "src/a.stub").unwrap();
+        let b_rec = files.iter().find(|f| f.path == "src/b.stub").unwrap();
+        assert_eq!(a_rec.blake3, a_v1_hash);
+        assert_eq!(b_rec.blake3, b_v1_hash);
+
+        // Both modified files must still be reported as stale for retry
+        let freshness = compute_freshness_with_registry(root, &config, Some(&db), &registry)
+            .expect("compute_freshness");
+        assert_eq!(freshness.stale_files_count, 2);
+        drop(db);
+
+        // Once fixed, retry re-indexes both files cleanly
+        fs::write(root.join("src/b.stub"), "fn b_v2\n").unwrap();
+        let retry = index_repo_with_registry(root, &config, false, &registry)
+            .expect("retry index after fixing extract failure");
+        assert_eq!(retry.indexed_files, 2);
+        assert_eq!(retry.skipped_unchanged, 0);
+
+        let after_retry = compute_freshness_with_registry(root, &config, None, &registry)
+            .expect("compute_freshness after retry");
+        assert_eq!(after_retry.stale_files_count, 0);
     }
 }
