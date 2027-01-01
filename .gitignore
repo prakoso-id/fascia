@@ -1,0 +1,6 @@
+/target/
+/.superpowers/
+/.worktrees/
+/.fascia/state.db*
+/.fascia/index.lock
+/.fascia/artifacts/
