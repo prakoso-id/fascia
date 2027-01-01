@@ -1,3 +1,4 @@
+pub mod git;
 pub mod models;
 
 use std::collections::HashSet;
