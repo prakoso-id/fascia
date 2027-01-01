@@ -1,3 +1,6 @@
+pub mod go;
+pub mod rust;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -5,6 +8,9 @@ use anyhow::Result;
 
 use crate::index::packages::PackageRegistry;
 use crate::ledger::models::{EdgeInput, SymbolInput};
+
+pub use go::GoAdapter;
+pub use rust::RustAdapter;
 
 pub struct ResolveContext<'a> {
     pub repo_root: &'a Path,
@@ -32,7 +38,7 @@ pub struct LanguageRegistry {
 
 impl LanguageRegistry {
     pub fn default_registry() -> Self {
-        Self::from_adapters(Vec::new())
+        Self::from_adapters(vec![Box::new(RustAdapter), Box::new(GoAdapter)])
     }
 
     pub fn from_adapters(adapters: Vec<Box<dyn LanguageAdapter>>) -> Self {
@@ -66,5 +72,23 @@ impl LanguageRegistry {
 
     pub fn adapters(&self) -> &[Box<dyn LanguageAdapter>] {
         &self.adapters
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_registry_registers_rust_and_go() {
+        let registry = LanguageRegistry::default_registry();
+        assert_eq!(
+            registry.adapter_for_path("src/lib.rs").map(|a| a.language_id()),
+            Some("rust")
+        );
+        assert_eq!(
+            registry.adapter_for_path("cmd/main.go").map(|a| a.language_id()),
+            Some("go")
+        );
     }
 }
