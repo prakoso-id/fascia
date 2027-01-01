@@ -1,5 +1,7 @@
 pub mod go;
+pub mod python;
 pub mod rust;
+pub mod typescript;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -10,7 +12,9 @@ use crate::index::packages::PackageRegistry;
 use crate::ledger::models::{EdgeInput, SymbolInput};
 
 pub use go::GoAdapter;
+pub use python::PythonAdapter;
 pub use rust::RustAdapter;
+pub use typescript::TypeScriptAdapter;
 
 pub struct ResolveContext<'a> {
     pub repo_root: &'a Path,
@@ -38,7 +42,12 @@ pub struct LanguageRegistry {
 
 impl LanguageRegistry {
     pub fn default_registry() -> Self {
-        Self::from_adapters(vec![Box::new(RustAdapter), Box::new(GoAdapter)])
+        Self::from_adapters(vec![
+            Box::new(RustAdapter),
+            Box::new(GoAdapter),
+            Box::new(TypeScriptAdapter),
+            Box::new(PythonAdapter),
+        ])
     }
 
     pub fn from_adapters(adapters: Vec<Box<dyn LanguageAdapter>>) -> Self {
@@ -80,8 +89,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_registry_registers_rust_and_go() {
+    fn test_default_registry_registers_all_adapters() {
         let registry = LanguageRegistry::default_registry();
+        assert_eq!(registry.adapters().len(), 4);
         assert_eq!(
             registry.adapter_for_path("src/lib.rs").map(|a| a.language_id()),
             Some("rust")
@@ -89,6 +99,24 @@ mod tests {
         assert_eq!(
             registry.adapter_for_path("cmd/main.go").map(|a| a.language_id()),
             Some("go")
+        );
+        for path in [
+            "src/app.ts",
+            "src/Button.tsx",
+            "src/util.js",
+            "src/Card.jsx",
+            "src/mod.mjs",
+            "src/legacy.cjs",
+        ] {
+            assert_eq!(
+                registry.adapter_for_path(path).map(|a| a.language_id()),
+                Some("typescript"),
+                "expected typescript adapter for {path}"
+            );
+        }
+        assert_eq!(
+            registry.adapter_for_path("pkg/app.py").map(|a| a.language_id()),
+            Some("python")
         );
     }
 }
