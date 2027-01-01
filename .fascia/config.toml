@@ -1,0 +1,137 @@
+schema_version = 1
+
+[project]
+name = "fascia"
+languages = ["rust"]
+
+[index]
+exclude = [
+    "target/**",
+    "dist/**",
+    "build/**",
+    "node_modules/**",
+    ".venv/**",
+    ".superpowers/**",
+    "docs/**",
+]
+max_file_bytes = 1048576
+
+[architecture]
+include_tests = false
+
+[[architecture.layers]]
+name = "cli"
+paths = ["src/cli/**"]
+
+[[architecture.layers]]
+name = "mcp"
+paths = ["src/mcp/**"]
+
+[[architecture.layers]]
+name = "index"
+paths = ["src/index/**"]
+
+[[architecture.layers]]
+name = "graph"
+paths = ["src/graph/**"]
+
+[[architecture.layers]]
+name = "arch"
+paths = ["src/arch/**"]
+
+[[architecture.layers]]
+name = "verify"
+paths = ["src/verify/**"]
+
+[[architecture.layers]]
+name = "infra"
+paths = ["src/config/**", "src/ledger/**"]
+
+[[architecture.rules]]
+id = "ARCH-001"
+kind = "forbid_dependency"
+from = "cli"
+to = ["mcp"]
+severity = "error"
+rationale = "Presentation sibling isolation: CLI adapter must never import MCP adapter."
+
+[[architecture.rules]]
+id = "ARCH-002"
+kind = "forbid_dependency"
+from = "mcp"
+to = ["cli"]
+severity = "error"
+rationale = "Presentation sibling isolation: MCP adapter must never import CLI adapter."
+
+[[architecture.rules]]
+id = "ARCH-003"
+kind = "forbid_dependency"
+from = "infra"
+to = ["index", "graph", "arch", "verify", "cli", "mcp"]
+severity = "error"
+rationale = "Infrastructure layer (config + ledger) must not depend on domain or presentation layers."
+
+[[architecture.rules]]
+id = "ARCH-004"
+kind = "forbid_dependency"
+from = "index"
+to = ["graph", "arch", "verify", "cli", "mcp"]
+severity = "error"
+rationale = "Index domain module may only depend on infra."
+
+[[architecture.rules]]
+id = "ARCH-005"
+kind = "forbid_dependency"
+from = "graph"
+to = ["arch", "verify", "cli", "mcp"]
+severity = "error"
+rationale = "Graph domain module may only depend on infra and index."
+
+[[architecture.rules]]
+id = "ARCH-006"
+kind = "forbid_dependency"
+from = "arch"
+to = ["verify", "cli", "mcp"]
+severity = "error"
+rationale = "Architecture conformance module may only depend on infra and index."
+
+[[architecture.rules]]
+id = "ARCH-007"
+kind = "forbid_dependency"
+from = "verify"
+to = ["cli", "mcp"]
+severity = "error"
+rationale = "Verification kernel must remain independent of CLI and MCP presentation layers."
+
+[[architecture.rules]]
+id = "ARCH-008"
+kind = "forbid_cycles"
+scope = "layers"
+severity = "error"
+rationale = "Architecture layers must form a strict DAG with zero cycles."
+
+[[architecture.rules]]
+id = "ARCH-009"
+kind = "forbid_cycles"
+scope = "modules"
+severity = "error"
+rationale = "Source modules must not form circular dependencies."
+
+[verify]
+default_profile = "quick"
+artifact_retention_runs = 100
+max_excerpt_bytes = 4096
+
+[[verify.checks]]
+name = "test"
+command = ["cargo", "test", "--quiet"]
+profiles = ["quick", "full"]
+timeout_secs = 300
+required = true
+
+[[verify.checks]]
+name = "clippy"
+command = ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
+profiles = ["full"]
+timeout_secs = 300
+required = true
