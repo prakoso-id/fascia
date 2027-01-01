@@ -160,6 +160,7 @@ pub enum Verdict {
     Pass,
     Fail,
     Warn,
+    Timeout,
     Error,
 }
 
@@ -169,6 +170,7 @@ impl Verdict {
             Self::Pass => "pass",
             Self::Fail => "fail",
             Self::Warn => "warn",
+            Self::Timeout => "timeout",
             Self::Error => "error",
         }
     }
@@ -178,6 +180,7 @@ impl Verdict {
             "pass" => Ok(Self::Pass),
             "fail" => Ok(Self::Fail),
             "warn" => Ok(Self::Warn),
+            "timeout" => Ok(Self::Timeout),
             "error" => Ok(Self::Error),
             other => bail!("invalid verdict '{other}'"),
         }

@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS runs (
     diff_hash TEXT,
     caller_agent TEXT,
     profile TEXT,
-    verdict TEXT NOT NULL CHECK (verdict IN ('pass', 'fail', 'warn', 'error')),
+    verdict TEXT NOT NULL CHECK (verdict IN ('pass', 'fail', 'warn', 'timeout', 'error')),
     summary_json TEXT NOT NULL
 );
 
