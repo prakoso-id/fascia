@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use globset::{Glob, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSetBuilder};
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub use init::{InitReport, init_repo};
@@ -80,8 +80,7 @@ impl ArchitectureConfig {
         for layer in &self.layers {
             let mut builder = GlobSetBuilder::new();
             for pattern in &layer.paths {
-                let norm_pat = normalize_rel_path(pattern);
-                let glob = Glob::new(&norm_pat).with_context(|| {
+                let glob = compile_glob(pattern).with_context(|| {
                     format!(
                         "invalid glob pattern '{}' in layer '{}'",
                         pattern, layer.name
@@ -317,7 +316,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
     }
 
     for pattern in &config.index.exclude {
-        Glob::new(&normalize_rel_path(pattern))
+        compile_glob(pattern)
             .with_context(|| format!("invalid glob in index.exclude: '{pattern}'"))?;
     }
 
@@ -333,6 +332,12 @@ pub fn validate_config(config: &Config) -> Result<()> {
         if name.is_empty() {
             bail!("architecture layer name cannot be empty");
         }
+        if layer.name != name {
+            bail!(
+                "architecture layer name '{}' must not have leading or trailing whitespace",
+                layer.name
+            );
+        }
         if name == "unlayered" {
             bail!("architecture layer name 'unlayered' is reserved");
         }
@@ -344,7 +349,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
         }
         for pattern in &layer.paths {
             let norm = normalize_rel_path(pattern);
-            Glob::new(&norm).with_context(|| {
+            compile_glob(pattern).with_context(|| {
                 format!("invalid glob pattern '{pattern}' in layer '{name}'")
             })?;
             if let Some(other_layer) = pattern_owners.insert(norm.clone(), name)
@@ -439,7 +444,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
                         rule.id
                     )
                 })?;
-                Glob::new(&normalize_rel_path(module)).with_context(|| {
+                compile_glob(module).with_context(|| {
                     format!(
                         "rule '{}' has invalid 'module' glob '{}'",
                         rule.id, module
@@ -452,7 +457,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
                     );
                 }
                 for ep in &rule.public_entrypoints {
-                    Glob::new(&normalize_rel_path(ep)).with_context(|| {
+                    compile_glob(ep).with_context(|| {
                         format!(
                             "rule '{}' has invalid public_entrypoint glob '{}'",
                             rule.id, ep
@@ -484,6 +489,14 @@ pub fn validate_config(config: &Config) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn compile_glob(pattern: &str) -> Result<Glob> {
+    let norm = normalize_rel_path(pattern);
+    GlobBuilder::new(&norm)
+        .literal_separator(true)
+        .build()
+        .map_err(Into::into)
 }
 
 fn normalize_rel_path(path: &str) -> String {
@@ -814,5 +827,59 @@ required = true
             Severity::Warn
         );
         assert_eq!(loaded.config.verify.checks.len(), 1);
+    }
+
+    #[test]
+    fn test_single_star_glob_does_not_cross_directory_separator() {
+        let mut config = Config::default();
+        config.architecture.layers = vec![
+            LayerConfig {
+                name: "root_rs".to_string(),
+                paths: vec!["src/*.rs".to_string()],
+            },
+            LayerConfig {
+                name: "domain".to_string(),
+                paths: vec!["src/domain/**".to_string()],
+            },
+        ];
+
+        validate_config(&config)
+            .expect("src/*.rs and src/domain/** must not overlap when literal_separator is true");
+        assert_eq!(
+            config
+                .architecture
+                .resolve_file_layer("src/main.rs")
+                .unwrap(),
+            Some("root_rs".to_string())
+        );
+        assert_eq!(
+            config
+                .architecture
+                .resolve_file_layer("src/domain/foo.rs")
+                .unwrap(),
+            Some("domain".to_string())
+        );
+        assert_eq!(
+            config
+                .architecture
+                .resolve_file_layer("src/other/bar.rs")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_untrimmed_layer_name() {
+        let mut config = Config::default();
+        config.architecture.layers = vec![LayerConfig {
+            name: " domain ".to_string(),
+            paths: vec!["src/domain/**".to_string()],
+        }];
+
+        let err = validate_config(&config).expect_err("untrimmed layer name must fail validation");
+        assert!(
+            err.to_string().contains("whitespace"),
+            "expected error mentioning whitespace, got: {err}"
+        );
     }
 }
