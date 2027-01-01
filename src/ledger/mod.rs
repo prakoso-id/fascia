@@ -154,9 +154,9 @@ impl StateDb {
             .with_context(|| format!("failed to open SQLite database {}", db_path.display()))?;
 
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;",
         )
         .context("failed to configure SQLite WAL pragmas")?;
@@ -890,10 +890,9 @@ pub fn prune_artifacts(repo_root: &Path, retain_runs: usize) -> Result<usize> {
     {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        if entry.file_type()?.is_dir() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let mtime = entry
-                .metadata()
+            let mtime = std::fs::symlink_metadata(&path)
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             run_dirs.push((mtime, name, path));
@@ -1124,6 +1123,38 @@ mod tests {
         assert!(!artifacts_root.join("run-0002").exists());
         assert!(artifacts_root.join("run-0003").exists());
         assert!(artifacts_root.join("run-0004").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_prune_artifacts_does_not_follow_symlinks() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let sentinel = outside.path().join("do_not_delete.txt");
+        std::fs::write(&sentinel, b"precious").expect("write sentinel");
+
+        for i in 1..=3 {
+            let run_id = format!("run-000{i}");
+            write_artifact(dir.path(), &run_id, "check", "stdout", b"ok").expect("write_artifact");
+        }
+
+        let artifacts_root = dir.path().join(".fascia").join("artifacts");
+        let link_path = artifacts_root.join("0000-escape-link");
+        std::os::unix::fs::symlink(outside.path(), &link_path).expect("create symlink");
+
+        let removed = prune_artifacts(dir.path(), 1).expect("prune_artifacts should ignore symlinks");
+        assert_eq!(removed, 2);
+        assert!(
+            sentinel.exists(),
+            "prune_artifacts must NEVER follow symlinks or delete their target"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link_path).is_ok(),
+            "symlink entry should remain untouched rather than being followed"
+        );
+        assert!(!artifacts_root.join("run-0001").exists());
+        assert!(!artifacts_root.join("run-0002").exists());
+        assert!(artifacts_root.join("run-0003").exists());
     }
 
     #[test]

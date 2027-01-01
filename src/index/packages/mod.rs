@@ -124,6 +124,22 @@ impl PackageRegistry {
         })
     }
 
+    pub fn owning_package_for_language(
+        &self,
+        rel_path: &str,
+        language: &str,
+    ) -> Option<&PackageInfo> {
+        let norm = normalize_rel_path(rel_path);
+        let target_lang = normalize_language(language);
+        self.packages.iter().find(|pkg| {
+            normalize_language(&pkg.language) == target_lang
+                && (pkg.root.is_empty()
+                    || norm == pkg.root
+                    || (norm.starts_with(&pkg.root)
+                        && norm.as_bytes().get(pkg.root.len()) == Some(&b'/')))
+        })
+    }
+
     pub fn resolve_package_root(&self, language: &str, pkg_name: &str) -> Option<&str> {
         let lang = normalize_language(language);
         if let Some(root) = self.by_lang_name.get(&(lang.clone(), pkg_name.to_string())) {
@@ -351,5 +367,43 @@ mod tests {
                 .map(|p| p.root.as_str()),
             Some("ml/eval")
         );
+    }
+
+    #[test]
+    fn test_owning_package_for_language_in_polyglot_monorepo() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // Root Rust Cargo.toml + nested package.json inside src/web/
+        fs::create_dir_all(root.join("src/web")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"polyglot-root\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/web/package.json"),
+            r#"{"name": "@polyglot/web", "version": "1.0.0"}"#,
+        )
+        .unwrap();
+
+        let registry = PackageRegistry::discover(root, &[]).expect("discover packages");
+
+        // Rust file inside src/web/ must resolve to the root Cargo.toml, not src/web/package.json
+        let rust_pkg = registry
+            .owning_package_for_language("src/web/handler.rs", "rust")
+            .expect("expected root rust package");
+        assert_eq!(rust_pkg.name, "polyglot-root");
+        assert_eq!(rust_pkg.root, "");
+        assert_eq!(rust_pkg.language, "rust");
+
+        // JS/TS files inside src/web/ must resolve to src/web/package.json
+        for lang in ["typescript", "javascript", "ts", "js"] {
+            let web_pkg = registry
+                .owning_package_for_language("src/web/app.js", lang)
+                .expect("expected nested web package");
+            assert_eq!(web_pkg.name, "@polyglot/web");
+            assert_eq!(web_pkg.root, "src/web");
+        }
     }
 }

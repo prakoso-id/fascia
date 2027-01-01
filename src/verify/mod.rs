@@ -188,7 +188,7 @@ pub fn run_gate(repo_root: &Path, config: &Config, opts: GateOptions) -> Result<
         .profile
         .unwrap_or_else(|| config.verify.default_profile.clone());
 
-    let arch = check_architecture(
+    let mut arch = check_architecture(
         repo_root,
         config,
         ArchCheckOptions {
@@ -200,6 +200,7 @@ pub fn run_gate(repo_root: &Path, config: &Config, opts: GateOptions) -> Result<
             caller_agent: opts.caller_agent.clone(),
         },
     )?;
+    arch.run_id = run_id.clone();
 
     let git = inspect_git_state(repo_root)?;
 
@@ -364,13 +365,20 @@ fn run_single_check(
     };
 
     let started = Instant::now();
-    let spawn_result = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .current_dir(&work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let spawn_result = cmd.spawn();
 
     let (stdout_bytes, stderr_bytes, exit_code, timed_out, spawn_failed) = match spawn_result {
         Err(err) => {
@@ -398,16 +406,14 @@ fn run_single_check(
                         let now = Instant::now();
                         if now >= deadline {
                             timed_out = true;
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            kill_child_process_tree(&mut child);
                             break;
                         }
                         let remaining = deadline.saturating_duration_since(now);
                         thread::sleep(remaining.min(POLL_INTERVAL));
                     }
                     Err(err) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_child_process_tree(&mut child);
                         let _ = stdout_reader.join();
                         let _ = stderr_reader.join();
                         return Err(err).with_context(|| {
@@ -468,6 +474,23 @@ fn run_single_check(
         stdout_artifact,
         stderr_artifact,
     })
+}
+
+fn kill_child_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn read_all_pipe<R: Read>(pipe: Option<R>) -> Vec<u8> {
@@ -862,12 +885,14 @@ mod tests {
         .expect("run_gate (fail_fast=false) should succeed");
 
         assert_eq!(gate_full.verdict, Verdict::Fail);
+        assert_eq!(gate_full.arch.run_id, gate_full.run_id);
         assert_eq!(gate_full.arch.verdict, Verdict::Fail);
         assert_eq!(gate_full.arch.new_error_count, 1);
         let verify_report = gate_full
             .verify
             .as_ref()
             .expect("verify must run when fail_fast=false");
+        assert_eq!(verify_report.run_id, gate_full.run_id);
         assert_eq!(verify_report.verdict, Verdict::Pass);
         assert_eq!(verify_report.checks.len(), 1);
 
@@ -903,6 +928,7 @@ mod tests {
         .expect("run_gate (fail_fast=true) should succeed");
 
         assert_eq!(gate_fast.verdict, Verdict::Fail);
+        assert_eq!(gate_fast.arch.run_id, gate_fast.run_id);
         assert_eq!(gate_fast.arch.verdict, Verdict::Fail);
         assert!(
             gate_fast.verify.is_none(),
@@ -963,5 +989,35 @@ mod tests {
         assert!(truncated);
         assert!(excerpt.len() <= 10);
         assert_eq!(excerpt, "🚀🚀");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_verify_timeout_kills_grandchild_process_group() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+
+        let mut config = Config::default();
+        config.verify.checks = vec![make_check(
+            "grandchild_sleep",
+            vec!["sh", "-c", "sleep 30 & wait"],
+            1,
+            true,
+        )];
+
+        let started = Instant::now();
+        let report = run_verify(root, &config, VerifyOptions::default())
+            .expect("run_verify should return timeout report without hanging on grandchild");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_secs_f64() < 4.0,
+            "timeout check with backgrounded grandchild must finish in < 4s, took {:.2}s",
+            elapsed.as_secs_f64()
+        );
+        assert_eq!(report.verdict, Verdict::Timeout);
+        assert_eq!(report.checks.len(), 1);
+        assert!(report.checks[0].timed_out);
+        assert_eq!(report.checks[0].status, CheckStatus::Timeout);
     }
 }

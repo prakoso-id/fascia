@@ -321,8 +321,10 @@ impl<'a> PythonExtractor<'a> {
         let mut roots: Vec<String> = Vec::new();
 
         // 1. Owning Python package root
-        if let Some(pkg) = self.ctx.packages.owning_package(&self.rel_path)
-            && pkg.language == "python"
+        if let Some(pkg) = self
+            .ctx
+            .packages
+            .owning_package_for_language(&self.rel_path, "python")
         {
             push_unique(&mut roots, pkg.root.clone());
             push_unique(&mut roots, join_rel(&pkg.root, "src"));

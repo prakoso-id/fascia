@@ -141,10 +141,28 @@ pub fn inspect_git_state(repo_root: &Path) -> Result<GitState> {
     })
 }
 
+fn validate_git_ref(base: &str) -> Result<()> {
+    if base.trim().is_empty()
+        || base.starts_with('-')
+        || base.trim_start().starts_with('-')
+        || base.contains(['\0', '\n', '\r'])
+    {
+        bail!(
+            "invalid git ref '{}': must be non-empty, not start with '-', and not contain NUL or newline characters",
+            base
+        );
+    }
+    Ok(())
+}
+
 /// Returns a sorted, deduplicated list of repo-relative paths changed in the working tree/index
 /// (when `base_ref` is `None`) or since `base_ref` (when `base_ref` is `Some`).
 /// Gracefully handles unborn/empty repos and non-git directories.
 pub fn changed_files_since(repo_root: &Path, base_ref: Option<&str>) -> Result<Vec<String>> {
+    if let Some(base) = base_ref {
+        validate_git_ref(base)?;
+    }
+
     if !is_git_work_tree(repo_root) {
         return Ok(Vec::new());
     }
@@ -152,7 +170,7 @@ pub fn changed_files_since(repo_root: &Path, base_ref: Option<&str>) -> Result<V
     let mut changed = BTreeSet::new();
 
     if let Some(base) = base_ref {
-        let diff_out = run_git(repo_root, &["diff", "--name-only", "-z", base])?;
+        let diff_out = run_git(repo_root, &["diff", "--name-only", "-z", base, "--"])?;
         if !diff_out.status.success() {
             bail!(
                 "git diff --name-only {} failed: {}",
@@ -306,5 +324,39 @@ mod tests {
 
         let changed = changed_files_since(dir.path(), None).expect("non-git changed_files_since");
         assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn test_changed_files_since_rejects_git_argument_injection() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        init_git_repo(root);
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        run_git_test(root, &["add", "src/a.rs"]);
+        run_git_test(root, &["commit", "-m", "initial"]);
+
+        let sentinel = Path::new("/tmp/fascia-should-not-exist");
+        let _ = fs::remove_file(sentinel);
+
+        let err = changed_files_since(root, Some("--output=/tmp/fascia-should-not-exist"))
+            .expect_err("option-like base_ref must be rejected");
+        assert!(
+            err.to_string().contains("invalid git ref"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "rejected base_ref must NEVER allow git to create files"
+        );
+
+        for bad in ["", "   ", "-p", " -p", "HEAD\n--stat", "HEAD\r", "HEAD\0"] {
+            assert!(
+                changed_files_since(root, Some(bad)).is_err(),
+                "expected invalid base_ref {:?} to be rejected",
+                bad
+            );
+        }
     }
 }

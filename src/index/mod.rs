@@ -178,7 +178,7 @@ pub fn index_repo_with_registry(
         let size_bytes = i64::try_from(source.len()).unwrap_or(i64::MAX);
         let loc = count_lines(&source);
         let package_root = packages
-            .owning_package(&rel_path)
+            .owning_package_for_language(&rel_path, adapter.language_id())
             .map(|p| p.root.clone())
             .unwrap_or_default();
         let module_path = parent_rel_dir(&rel_path);

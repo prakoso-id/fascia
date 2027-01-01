@@ -21,6 +21,11 @@ use crate::verify::{GateOptions, VerifyOptions, run_gate, run_verify};
 
 pub use guard::resolve_guarded_repo;
 
+const MAX_MAP_DEPTH: usize = 10;
+const MAX_MAP_NODES: usize = 200;
+const MAX_QUERY_HOPS: usize = 3;
+const MAX_QUERY_LIMIT: usize = 200;
+const MAX_IMPACT_DEPTH: usize = 10;
 const MAX_LEDGER_LIMIT: usize = 200;
 
 /// Configuration for the Fascia MCP stdio server.
@@ -277,9 +282,9 @@ impl FasciaMcpServer {
         Parameters(params): Parameters<MapParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let refresh = params.refresh.unwrap_or(false);
-        let depth = params.depth.unwrap_or(2);
+        let depth = params.depth.unwrap_or(2).clamp(1, MAX_MAP_DEPTH);
         let focus = params.focus;
-        let max_nodes = params.max_nodes.unwrap_or(50);
+        let max_nodes = params.max_nodes.unwrap_or(50).clamp(1, MAX_MAP_NODES);
 
         run_blocking_tool(self.config.clone(), params.repo, refresh, move |repo_root| {
             let loaded = load_config(&repo_root)?;
@@ -309,8 +314,8 @@ impl FasciaMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         let refresh = params.refresh.unwrap_or(false);
         let target = params.target;
-        let hops = params.hops.unwrap_or(1);
-        let limit = params.limit.unwrap_or(40);
+        let hops = params.hops.unwrap_or(1).clamp(1, MAX_QUERY_HOPS);
+        let limit = params.limit.unwrap_or(40).clamp(1, MAX_QUERY_LIMIT);
 
         run_blocking_tool(self.config.clone(), params.repo, refresh, move |repo_root| {
             let loaded = load_config(&repo_root)?;
@@ -341,7 +346,7 @@ impl FasciaMcpServer {
         let refresh = params.refresh.unwrap_or(false);
         let paths = params.paths.unwrap_or_default();
         let base_ref = params.base_ref;
-        let max_depth = params.max_depth.unwrap_or(5);
+        let max_depth = params.max_depth.unwrap_or(5).clamp(1, MAX_IMPACT_DEPTH);
         let include_scoped_calls = params.include_scoped_calls.unwrap_or(true);
 
         run_blocking_tool(self.config.clone(), params.repo, refresh, move |repo_root| {

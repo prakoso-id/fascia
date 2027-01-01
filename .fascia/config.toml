@@ -93,7 +93,7 @@ kind = "forbid_dependency"
 from = "arch"
 to = ["verify", "cli", "mcp"]
 severity = "error"
-rationale = "Architecture conformance module may only depend on infra and index."
+rationale = "Architecture conformance module may only depend on infra, index, and graph."
 
 [[architecture.rules]]
 id = "ARCH-007"

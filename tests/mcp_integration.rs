@@ -430,9 +430,12 @@ fn test_review_focus_mcp_blocks_symlink_and_dotdot_escape() {
     setup_clean_rust_repo(&outside_repo);
 
     // Create symlink inside allowed_root pointing outside allowed_root
-    let symlink_path = allowed_root.join("escape_link");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside_repo, &symlink_path).expect("create symlink");
+    let symlink_path = {
+        let p = allowed_root.join("escape_link");
+        std::os::unix::fs::symlink(&outside_repo, &p).expect("create symlink");
+        p
+    };
 
     // Direct unit check on resolve_guarded_repo
     let allowed_roots = vec![allowed_root.clone()];
@@ -441,6 +444,7 @@ fn test_review_focus_mcp_blocks_symlink_and_dotdot_escape() {
             .is_err(),
         "resolve_guarded_repo must reject '..' escape"
     );
+    #[cfg(unix)]
     assert!(
         resolve_guarded_repo(
             Some(symlink_path.to_str().unwrap()),
@@ -467,18 +471,21 @@ fn test_review_focus_mcp_blocks_symlink_and_dotdot_escape() {
     );
 
     // Attempt symlink escape via fascia_index and fascia_map
-    let sym_str = symlink_path.to_str().unwrap();
-    let sym_index_resp = client.call_tool("fascia_index", json!({ "repo": sym_str }));
-    assert!(
-        McpStdioClient::is_mcp_error(&sym_index_resp),
-        "expected MCP error for symlink escape on fascia_index, got: {sym_index_resp}"
-    );
+    #[cfg(unix)]
+    {
+        let sym_str = symlink_path.to_str().unwrap();
+        let sym_index_resp = client.call_tool("fascia_index", json!({ "repo": sym_str }));
+        assert!(
+            McpStdioClient::is_mcp_error(&sym_index_resp),
+            "expected MCP error for symlink escape on fascia_index, got: {sym_index_resp}"
+        );
 
-    let sym_map_resp = client.call_tool("fascia_map", json!({ "repo": sym_str }));
-    assert!(
-        McpStdioClient::is_mcp_error(&sym_map_resp),
-        "expected MCP error for symlink escape on fascia_map, got: {sym_map_resp}"
-    );
+        let sym_map_resp = client.call_tool("fascia_map", json!({ "repo": sym_str }));
+        assert!(
+            McpStdioClient::is_mcp_error(&sym_map_resp),
+            "expected MCP error for symlink escape on fascia_map, got: {sym_map_resp}"
+        );
+    }
 
     // Attempt direct absolute outside path via fascia_gate
     let abs_resp = client.call_tool(
@@ -550,4 +557,72 @@ fn test_review_focus_mcp_read_tool_does_not_create_fascia_in_non_git_dir() {
         !plain_dir.join(".fascia").exists(),
         "rejected fascia_index must NEVER create .fascia/ in a non-git directory"
     );
+}
+
+#[test]
+fn test_mcp_rejects_git_arg_injection_and_clamps_token_safety_params() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let repo = sandbox.path().join("repo_clean");
+    setup_clean_rust_repo(&repo);
+
+    let mut client = McpStdioClient::spawn(
+        sandbox.path(),
+        &["--allowed-root", sandbox.path().to_str().unwrap()],
+    );
+    client.initialize("hardening-tester");
+
+    let repo_str = repo.to_str().unwrap();
+    McpStdioClient::parse_tool_payload(&client.call_tool("fascia_index", json!({ "repo": repo_str })));
+
+    // 1. Critical #1: Reject option-like base_ref in MCP tools and create no file.
+    let sentinel = Path::new("/tmp/fascia-should-not-exist");
+    let _ = fs::remove_file(sentinel);
+
+    let impact_inj = client.call_tool(
+        "fascia_impact",
+        json!({ "repo": repo_str, "base_ref": "--output=/tmp/fascia-should-not-exist" }),
+    );
+    assert!(
+        McpStdioClient::is_mcp_error(&impact_inj),
+        "fascia_impact must reject option-like base_ref, got: {impact_inj}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "git argument injection must NEVER create files"
+    );
+
+    let gate_inj = client.call_tool(
+        "fascia_gate",
+        json!({ "repo": repo_str, "base_ref": "--output=/tmp/fascia-should-not-exist" }),
+    );
+    assert!(
+        McpStdioClient::is_mcp_error(&gate_inj),
+        "fascia_gate must reject option-like base_ref, got: {gate_inj}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "git argument injection via fascia_gate must NEVER create files"
+    );
+
+    // 2. Important #3: Clamp max_nodes, depth, limit, hops, and max_depth safely.
+    let map_clamped = McpStdioClient::parse_tool_payload(&client.call_tool(
+        "fascia_map",
+        json!({ "repo": repo_str, "depth": 999, "max_nodes": 0 }),
+    ));
+    assert_eq!(map_clamped["depth"], 10);
+    assert_eq!(map_clamped["truncated"], true);
+    assert_eq!(map_clamped["nodes"].as_array().unwrap().len(), 1);
+
+    let query_clamped = McpStdioClient::parse_tool_payload(&client.call_tool(
+        "fascia_query",
+        json!({ "repo": repo_str, "target": "domain_value", "hops": 99, "limit": 1_000_000 }),
+    ));
+    assert_eq!(query_clamped["hops"], 3);
+    assert_eq!(query_clamped["limit"], 200);
+
+    let impact_clamped = McpStdioClient::parse_tool_payload(&client.call_tool(
+        "fascia_impact",
+        json!({ "repo": repo_str, "paths": ["src/domain/mod.rs"], "max_depth": 999 }),
+    ));
+    assert_eq!(impact_clamped["max_depth"], 10);
 }

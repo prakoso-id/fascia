@@ -684,17 +684,79 @@ fn is_rust_item_kind(kind: &str) -> bool {
 
 fn is_test_attribute(text: &str) -> bool {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains("not(test)") {
+    let Some(inner) = compact
+        .strip_prefix("#![")
+        .or_else(|| compact.strip_prefix("#["))
+        .and_then(|s| s.strip_suffix(']'))
+    else {
         return false;
-    }
-    if compact.contains("cfg(test)")
-        || compact.contains("cfg(all(test,")
-        || compact.contains(",test))")
-        || compact.contains("cfg(any(test,")
-    {
+    };
+
+    let attr_path = inner.split(['(', '=']).next().unwrap_or("");
+    if attr_path == "test" || attr_path.ends_with("::test") {
         return true;
     }
-    compact == "#[test]" || compact.ends_with("::test]")
+
+    if attr_path == "cfg"
+        && let Some(cfg_body) = inner
+            .strip_prefix("cfg(")
+            .and_then(|s| s.strip_suffix(')'))
+    {
+        return cfg_expr_has_positive_test(cfg_body);
+    }
+
+    false
+}
+
+fn cfg_expr_has_positive_test(expr: &str) -> bool {
+    let expr = expr.trim();
+    if expr == "test" {
+        return true;
+    }
+    if let Some(inner) = expr.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+        return split_top_level_commas(inner)
+            .into_iter()
+            .any(cfg_expr_has_positive_test);
+    }
+    if let Some(inner) = expr.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
+        return split_top_level_commas(inner)
+            .into_iter()
+            .any(cfg_expr_has_positive_test);
+    }
+    false
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut start = 0usize;
+
+    for (idx, ch) in s.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 fn has_pub_visibility(node: Node<'_>, source: &[u8]) -> bool {
@@ -711,7 +773,7 @@ fn has_pub_visibility(node: Node<'_>, source: &[u8]) -> bool {
 }
 
 fn determine_crate_src_dir(rel_path: &str, ctx: &ResolveContext) -> String {
-    if let Some(pkg) = ctx.packages.owning_package(rel_path) {
+    if let Some(pkg) = ctx.packages.owning_package_for_language(rel_path, "rust") {
         let src_dir = join_rel(&pkg.root, "src");
         let prefix = format!("{src_dir}/");
         if rel_path.starts_with(&prefix)
@@ -1057,5 +1119,129 @@ pub fn run(obj: Foo) {
             .expect("expected heuristic call to obj.new()");
         assert_eq!(method_call.confidence, EdgeConfidence::Heuristic);
         assert_eq!(method_call.dst_file_path, None);
+    }
+
+    #[test]
+    fn test_rust_tokio_test_args_and_middle_cfg_all_test_attributes() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let source = r#"
+#[tokio::test(flavor = "multi_thread")]
+async fn async_multi_thread_test() {}
+
+#[cfg(all(unix, test, feature = "foo"))]
+fn unix_middle_test_helper() {}
+
+#[cfg(not(test))]
+fn prod_only_fn() {}
+
+#[cfg(all(unix, not(test)))]
+fn unix_prod_only_fn() {}
+"#;
+
+        let mut known_files = HashSet::new();
+        known_files.insert("src/lib.rs".to_string());
+
+        let packages = PackageRegistry::discover(root, &[]).expect("discover packages");
+        let ctx = ResolveContext {
+            repo_root: root,
+            known_files: &known_files,
+            packages: &packages,
+        };
+
+        let extracted = RustAdapter
+            .extract("src/lib.rs", source, &ctx)
+            .expect("extract rust");
+
+        let tokio_sym = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "async_multi_thread_test")
+            .expect("expected async_multi_thread_test symbol");
+        assert!(
+            tokio_sym.is_test,
+            "#[tokio::test(flavor = \"multi_thread\")] must set is_test == true"
+        );
+
+        let middle_cfg_sym = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "unix_middle_test_helper")
+            .expect("expected unix_middle_test_helper symbol");
+        assert!(
+            middle_cfg_sym.is_test,
+            "#[cfg(all(unix, test, feature = \"foo\"))] must set is_test == true"
+        );
+
+        let prod_only_sym = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "prod_only_fn")
+            .expect("expected prod_only_fn symbol");
+        assert!(
+            !prod_only_sym.is_test,
+            "#[cfg(not(test))] must keep is_test == false"
+        );
+
+        let unix_prod_sym = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "unix_prod_only_fn")
+            .expect("expected unix_prod_only_fn symbol");
+        assert!(
+            !unix_prod_sym.is_test,
+            "#[cfg(all(unix, not(test)))] must keep is_test == false"
+        );
+    }
+
+    #[test]
+    fn test_rust_polyglot_monorepo_resolves_crate_root_over_nested_package_json() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src/web")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"polyglot-rust\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/web/package.json"),
+            r#"{"name": "@polyglot/web", "version": "1.0.0"}"#,
+        )
+        .unwrap();
+
+        let source = "use crate::core::engine;\npub fn handle() { engine(); }\n";
+
+        let mut known_files = HashSet::new();
+        for f in ["src/lib.rs", "src/core.rs", "src/web/handler.rs"] {
+            known_files.insert(f.to_string());
+        }
+
+        let packages = PackageRegistry::discover(root, &[]).expect("discover packages");
+        let ctx = ResolveContext {
+            repo_root: root,
+            known_files: &known_files,
+            packages: &packages,
+        };
+
+        let extracted = RustAdapter
+            .extract("src/web/handler.rs", source, &ctx)
+            .expect("extract rust in polyglot repo");
+
+        let core_edge = extracted
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Import && e.dst_file_path.as_deref() == Some("src/core.rs"))
+            .expect("expected crate::core::engine to resolve via root Cargo.toml to src/core.rs");
+        assert!(!core_edge.external);
     }
 }

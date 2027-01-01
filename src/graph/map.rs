@@ -294,7 +294,8 @@ pub fn build_map(repo_root: &Path, config: &Config, opts: MapOptions) -> Result<
 
     // Apply max_nodes truncation, prioritizing focus seeds and highest-degree hubs.
     let total_nodes = all_nodes.len();
-    let truncated = opts.max_nodes > 0 && total_nodes > opts.max_nodes;
+    let max_nodes = opts.max_nodes.max(1);
+    let truncated = total_nodes > max_nodes;
 
     if truncated {
         all_nodes.sort_by(|a, b| {
@@ -306,7 +307,7 @@ pub fn build_map(repo_root: &Path, config: &Config, opts: MapOptions) -> Result<
                 .then_with(|| b.file_count.cmp(&a.file_count))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        all_nodes.truncate(opts.max_nodes);
+        all_nodes.truncate(max_nodes);
     }
 
     all_nodes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -483,5 +484,20 @@ mod tests {
         assert!(trunc.truncated);
         assert_eq!(trunc.nodes.len(), 2);
         assert!(trunc.total_nodes > 2);
+
+        // Token-safety: max_nodes = 0 must clamp to 1 and truncate multi-module repos.
+        let clamped = build_map(
+            root,
+            &config,
+            MapOptions {
+                depth: 2,
+                focus: None,
+                max_nodes: 0,
+            },
+        )
+        .expect("build_map max_nodes=0");
+        assert!(clamped.truncated);
+        assert_eq!(clamped.nodes.len(), 1);
+        assert!(clamped.total_nodes > 1);
     }
 }
