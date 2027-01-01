@@ -91,7 +91,7 @@ fn to_query_symbol(sym: &SymbolRecord, file_path: &str) -> QuerySymbol {
 
 pub fn query_graph(repo_root: &Path, config: &Config, opts: QueryOptions) -> Result<QueryResult> {
     let hops = opts.hops.clamp(1, 3);
-    let limit = opts.limit;
+    let limit = opts.limit.max(1);
 
     let db = StateDb::open_read_only(repo_root)?;
     let index_freshness = compute_freshness(repo_root, config, db.as_ref())?;
@@ -158,11 +158,17 @@ pub fn query_graph(repo_root: &Path, config: &Config, opts: QueryOptions) -> Res
         }
     }
 
+    let mut truncated = false;
+
     let mut matched_files: Vec<String> = seed_file_ids
         .iter()
         .filter_map(|id| files_by_id.get(id).map(|f| f.path.clone()))
         .collect();
     matched_files.sort();
+    if matched_files.len() > limit {
+        truncated = true;
+        matched_files.truncate(limit);
+    }
 
     let mut matched_symbols: Vec<QuerySymbol> = if !matched_symbol_records.is_empty() {
         matched_symbol_records
@@ -194,6 +200,10 @@ pub fn query_graph(repo_root: &Path, config: &Config, opts: QueryOptions) -> Res
             .then_with(|| a.start_line.cmp(&b.start_line))
             .then_with(|| a.name.cmp(&b.name))
     });
+    if matched_symbols.len() > limit {
+        truncated = true;
+        matched_symbols.truncate(limit);
+    }
 
     // Build undirected adjacency over resolved internal file edges for k-hop BFS.
     let mut adj: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -262,8 +272,7 @@ pub fn query_graph(repo_root: &Path, config: &Config, opts: QueryOptions) -> Res
 
     nodes.sort_by(|a, b| a.hop.cmp(&b.hop).then_with(|| a.path.cmp(&b.path)));
 
-    let mut truncated = false;
-    if limit > 0 && nodes.len() > limit {
+    if nodes.len() > limit {
         truncated = true;
         nodes.truncate(limit);
     }
@@ -312,7 +321,7 @@ pub fn query_graph(repo_root: &Path, config: &Config, opts: QueryOptions) -> Res
             .then_with(|| a.dst_raw.cmp(&b.dst_raw))
     });
 
-    if limit > 0 && query_edges.len() > limit {
+    if query_edges.len() > limit {
         truncated = true;
         query_edges.truncate(limit);
     }
@@ -466,5 +475,64 @@ mod tests {
         .expect("query limited");
         assert!(limited.truncated);
         assert_eq!(limited.nodes.len(), 2);
+    }
+
+    #[test]
+    fn test_query_broad_substring_caps_matched_files_and_symbols() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"broad\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(root.join("src/lib.rs"), "pub mod a;\npub mod b;\npub mod c;\n").unwrap();
+        fs::write(root.join("src/a.rs"), "pub fn alpha_one() {}\npub fn alpha_two() {}\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn beta_one() {}\npub fn beta_two() {}\n").unwrap();
+        fs::write(root.join("src/c.rs"), "pub fn gamma_one() {}\npub fn gamma_two() {}\n").unwrap();
+
+        let config = Config::default();
+        index_repo(root, &config, false).expect("index fixture");
+
+        // Broad substring "src" matches all 4 files and no symbol names directly,
+        // exercising the fallback symbol-collection branch.
+        let capped = query_graph(
+            root,
+            &config,
+            QueryOptions {
+                target: "src".to_string(),
+                hops: 1,
+                limit: 2,
+            },
+        )
+        .expect("broad query capped");
+
+        assert!(capped.truncated);
+        assert_eq!(capped.limit, 2);
+        assert_eq!(capped.matched_files.len(), 2);
+        assert_eq!(capped.matched_symbols.len(), 2);
+        assert!(capped.nodes.len() <= 2);
+        assert!(capped.edges.len() <= 2);
+
+        // limit = 0 must clamp to 1 so 0 cannot bypass capping.
+        let zero_clamped = query_graph(
+            root,
+            &config,
+            QueryOptions {
+                target: "src".to_string(),
+                hops: 1,
+                limit: 0,
+            },
+        )
+        .expect("broad query limit 0 clamped");
+
+        assert!(zero_clamped.truncated);
+        assert_eq!(zero_clamped.limit, 1);
+        assert_eq!(zero_clamped.matched_files.len(), 1);
+        assert_eq!(zero_clamped.matched_symbols.len(), 1);
+        assert_eq!(zero_clamped.nodes.len(), 1);
     }
 }
